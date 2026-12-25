@@ -1,0 +1,11 @@
+langchain
+langchain-google-genai
+dotenv
+requests
+airportsdata
+pycountry
+fastapi
+tavily-python
+psycopg[binary]
+uvicorn
+jinja2
