@@ -98,6 +98,25 @@ All five run in sequence, share one `TravelState`, and LangGraph saves checkpoin
 
 ---
 
+## 🔭 Watch the agents work
+
+Every run can be traced in LangSmith, so you can see each agent, tool call and Gemini request.
+
+![LangSmith trace of a TripMate run showing all five agents](docs/langsmith-trace.png)
+
+One sample run for a 5-day Japan trip from India:
+
+| Step | Time |
+|---|---|
+| 🛫 Flight agent | 4.91s |
+| 🏨 Hotel agent | 6.71s |
+| 🌦️ Weather agent | 9.39s |
+| 🗓️ Itinerary agent | 5.27s |
+| ✨ Final agent | 6.04s |
+| **Whole run** | **34.68s · 15.5K tokens · $0.0129** |
+
+---
+
 ## 🗂️ Project layout
 
 ```text
