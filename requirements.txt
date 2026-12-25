@@ -10,3 +10,6 @@ psycopg[binary]
 uvicorn
 jinja2
 langgraph-checkpoint-postgres
+langchain-mcp-adapters
+nest_asyncio
+mcp
