@@ -22,7 +22,7 @@
 
 ## 🤯 What is this?
 
-You type where you want to go. Five agents line up like an airport relay team and hand you back:
+You type where you want to go. Three agents gather flights, hotels and weather at the same time, then a fourth writes your plan:
 
 | | You get |
 |---|---|
@@ -48,19 +48,17 @@ flowchart TB
 
     U --> UI
     UI -- "message + thread_id" --> API
-    API -- "run_travel_agent()" --> F
+    API -- "run_travel_agent()" --> GRAPH
 
     subgraph GRAPH["🧠 LangGraph pipeline · shared TravelState"]
         direction TB
-        F["🛫 <b>1 · Flight Agent</b><br/>✈️ AviationStack + Gemini"]
-        H["🏨 <b>2 · Hotel Agent</b><br/>🔌 MCP · Tavily Search"]
-        W["🌦️ <b>3 · Weather Agent</b><br/>🔌 MCP · OpenWeatherMap"]
-        I["🗓️ <b>4 · Itinerary Agent</b><br/>💎 Google Gemini"]
-        R["✨ <b>5 · Final Agent</b><br/>💎 Google Gemini"]
-        F -- "flight_results" --> H
-        H -- "+ hotel_results" --> W
-        W -- "+ weather_results" --> I
-        I -- "+ itinerary" --> R
+        F["🛫 <b>Flight Agent</b><br/>✈️ AviationStack"]
+        H["🏨 <b>Hotel Agent</b><br/>🔎 Tavily Search"]
+        W["🌦️ <b>Weather Agent</b><br/>Gemini + OpenWeatherMap"]
+        R["✨ <b>Final Agent</b><br/>💎 Google Gemini"]
+        F -- "flight_results" --> R
+        H -- "hotel_results" --> R
+        W -- "weather_results" --> R
     end
 
     GRAPH -. "checkpoints by thread_id" .-> DB[("🐘 PostgreSQL")]
@@ -73,47 +71,53 @@ flowchart TB
 
     class U,OUT user
     class UI,API app
-    class F,H,W,I,R agent
+    class F,H,W,R agent
     class DB db
     style GRAPH fill:#E8F1F8,stroke:#1557D6,stroke-width:2px,stroke-dasharray:6 4,color:#10233F
 ```
 
 | Agent | Mission | Powered by |
 |---|---|---|
-| 🛫 `flight_agent` | Looks up live flight status and explains it | AviationStack + Gemini |
-| 🏨 `hotel_agent` | Hunts the web for hotels | Tavily (remote MCP) |
-| 🌦️ `weather_agent` | Finds the destination, then fetches weather and forecast | Gemini + local weather MCP server |
-| 🗓️ `itinerary_agent` | Builds a practical, budget-aware plan | Gemini |
-| ✨ `final_agent` | Polishes everything into the final answer | Gemini |
+| 🛫 `flight_agent` | Looks up live flight status | AviationStack |
+| 🏨 `hotel_agent` | Searches the web for hotels | Tavily API |
+| 🌦️ `weather_agent` | Finds the destination, then fetches weather and forecast | Gemini + OpenWeatherMap |
+| ✨ `final_agent` | Builds the itinerary and writes the final answer | Gemini |
 
-All five run in sequence, share one `TravelState`, and LangGraph saves checkpoints to PostgreSQL by `thread_id`.
-
-### 🔌 MCP connections
-
-| Server | Transport | Used for |
-|---|---|---|
-| Tavily | Streamable HTTP | Hotel search |
-| Weather (`weather_mcp_server.py`) | stdio | `get_current_weather`, `get_forecast` |
-| AviationStack (`aviationstack-mcp`) | stdio via `uvx` | Configured, but no agent calls it yet |
+The first three run in parallel, and `final_agent` waits for all of them. Each lookup has an 8-second limit. LangGraph saves one checkpoint per request to PostgreSQL by `thread_id`.
 
 ---
 
 ## 🔭 Watch the agents work
 
-Every run can be traced in LangSmith, so you can see each agent, tool call and Gemini request.
+Every run can be traced in LangSmith, so you can see each agent and Gemini request.
 
-![LangSmith trace of a TripMate run showing all five agents](docs/langsmith-trace.png)
+The trace below is from before the optimisation, when the agents ran one after another.
 
-One sample run for a 5-day Japan trip from India:
+![LangSmith trace of a TripMate run before optimisation](docs/langsmith-trace.png)
 
-| Step | Time |
-|---|---|
-| 🛫 Flight agent | 4.91s |
-| 🏨 Hotel agent | 6.71s |
-| 🌦️ Weather agent | 9.39s |
-| 🗓️ Itinerary agent | 5.27s |
-| ✨ Final agent | 6.04s |
-| **Whole run** | **34.68s · 15.5K tokens · $0.0129** |
+## **Response time fell from 34.68s to 8.74s, a 75% reduction (about 4× faster).**
+
+![LangSmith trace of a TripMate run after optimisation](docs/optimized-langsmith-trace.png)
+
+
+Measured in LangSmith on the same 5-day Japan trip request, one run each:
+
+| Metric | Before | After | Reduction |
+|---|---|---|---|
+| Response time | 34.68s | 8.74s | **75%** |
+| Tokens | 15.5K | 3.1K | 80% |
+| Cost per request | $0.0129 | $0.0036 | 72% |
+| LLM calls | 4 | 2 | 50% |
+
+Timings vary by request and API speed. A later 5-day Dubai request took 12.02s.
+
+### What changed
+
+- Flight, hotel and weather lookups run in parallel instead of one after another
+- The flight summary LLM call was removed
+- The itinerary and final agents were merged, with shorter output
+- Hotel and weather data are fetched directly instead of through MCP
+- One checkpoint is saved per request instead of one after every step
 
 ---
 
@@ -125,9 +129,9 @@ One sample run for a 5-day Japan trip from India:
 ├── backend.py                # LangGraph agents and checkpointer
 ├── tools/
 │   ├── flight_tool.py        # Route parsing and AviationStack requests
-│   ├── mcp_client.py         # MCP connections and destination extraction
-│   ├── weather_mcp_server.py # Local weather MCP server
-│   └── tavily_tool.py        # Direct Tavily client (currently unused)
+│   ├── mcp_client.py         # Destination extraction (MCP client)
+│   ├── weather_mcp_server.py # Weather functions (also runs as an MCP server)
+│   └── tavily_tool.py        # Hotel search via the Tavily API
 ├── templates/
 │   └── index.html
 └── static/
@@ -147,7 +151,6 @@ One sample run for a 5-day Japan trip from India:
 | Checkpoints | PostgreSQL via `AsyncPostgresSaver` |
 | Flights | AviationStack REST API |
 | Weather | OpenWeatherMap |
-| Tool protocol | Model Context Protocol (MCP) |
 | Airport data | `airportsdata`, `pycountry` |
 | Web search | Tavily |
 | Tracing (optional) | LangSmith |
@@ -177,7 +180,7 @@ source venv/bin/activate      # Windows: venv\Scripts\activate
 pip install fastapi uvicorn jinja2 pydantic python-dotenv certifi requests \
     langgraph langgraph-checkpoint-postgres langchain-core \
     langchain-google-genai langchain-mcp-adapters mcp \
-    airportsdata pycountry "psycopg[binary]"
+    airportsdata pycountry "psycopg[binary]" tavily-python
 ```
 
 ### 4. Add your keys
@@ -246,7 +249,7 @@ Response:
   "hotel_results": "...",
   "weather_results": "...",
   "itinerary": "...",
-  "llm_calls": 4
+  "llm_calls": 2
 }
 ```
 
@@ -275,7 +278,7 @@ An empty message returns `400`, and a failed run returns `500`, both with `succe
 
 ## 🗺️ Next destinations
 
-- [ ] Run flight, hotel and weather agents in parallel
+- [x] Run flight, hotel and weather agents in parallel
 - [ ] Use earlier messages in follow-up requests
 - [ ] Stream agent progress to the UI
 - [ ] Forecast for the actual travel dates
