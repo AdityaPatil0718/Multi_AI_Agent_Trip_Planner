@@ -389,7 +389,12 @@ def parse_route(query: str):
     if match:
         origin_text = match.group(1)
         dep_iata = resolve_location_to_iata(origin_text)
-        return dep_iata, None
+
+        # "Japan trip from India": the destination is named before "from".
+        others = (resolve_location_to_iata(m) for m in find_location_mentions(q))
+        arr_iata = next((c for c in others if c and c != dep_iata), None)
+
+        return dep_iata, arr_iata
 
     # Pattern: flights to X
     match = re.search(r"\bto\s+(.+?)(?:[.!?]|$)", q_lower)

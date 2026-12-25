@@ -1,4 +1,4 @@
-import os 
+import os
 import certifi
 from dotenv import load_dotenv
 
@@ -7,10 +7,11 @@ load_dotenv()
 os.environ["SSL_CERT_FILE"] = certifi.where()
 os.environ["REQUESTS_CA_BUNDLE"] = certifi.where()
 
-from typing import TypedDict, Annotated
+from typing import Any, TypedDict, Annotated
 import operator
 import uuid
 import asyncio
+import time
 import psycopg
 from psycopg.rows import dict_row
 
@@ -23,10 +24,15 @@ from langchain_core.messages import (
     SystemMessage,
 )
 from langchain_google_genai import ChatGoogleGenerativeAI
-# from tools.tavily_tool import tavily_search
+
 from tools.flight_tool import search_flights
-from tools.mcp_client import tavily_mcp_search, aviation_mcp_call, extract_destination, forecast_mcp_search, weather_mcp_search
-from typing import Any
+from tools.tavily_tool import tavily_search
+from tools.mcp_client import extract_destination
+from tools.weather_mcp_server import get_current_weather, get_forecast
+
+# Longest time any one lookup may hold up the response
+LOOKUP_TIMEOUT_SECONDS = 8
+
 
 def get_database_url():
     database_url = os.getenv("DATABASE_URL")
@@ -37,6 +43,7 @@ def get_database_url():
         )
 
     return database_url
+
 
 def normalize_content(content: Any) -> str:
     """Convert string or structured text content into a plain string."""
@@ -59,13 +66,29 @@ def normalize_content(content: Any) -> str:
     return str(content)
 
 
+async def run_lookup(name: str, func, *args):
+    """Run a blocking lookup in a thread, with a time limit."""
+    start = time.perf_counter()
+    try:
+        return await asyncio.wait_for(
+            asyncio.to_thread(func, *args),
+            timeout=LOOKUP_TIMEOUT_SECONDS,
+        )
+    except Exception as exc:
+        # Keep details in the server log: request errors can contain API keys.
+        print(f"{name} failed: {exc!r}")
+        return f"{name} information unavailable."
+    finally:
+        print(f"{name}: {time.perf_counter() - start:.2f}s")
+
+
 # =========================
 # LLM
 # =========================
 
 llm = ChatGoogleGenerativeAI(
     model="gemini-3.5-flash-lite",
-    api_key=os.getenv("GEMINI_API_KEY")
+    api_key=os.getenv("GEMINI_API_KEY"),
 )
 
 
@@ -84,236 +107,63 @@ class TravelState(TypedDict):
 
 
 # =========================
-# Flight Agent
+# Lookup Nodes (run in parallel)
 # =========================
-
-# def flight_agent(state: TravelState):
-#     query = state["user_query"]
-#     flight_data = search_flights(query)
-
-#     return {
-#         "flight_results": flight_data,
-#         "messages": [
-#             AIMessage(content="Flight results fetched.")
-#         ],
-#         "llm_calls": state.get("llm_calls", 0) + 1
-#     }
-
-
-
-
-# Flight Tool Router Prompt
-FLIGHT_AGENT_PROMPT = """
-You are a travel flight expert.
-
-User Query:
-{query}
-
-Airport Information:
-{airport_data}
-
-Airline Information:
-{airline_data}
-
-Generate:
-
-1. Likely departure airport
-2. Likely arrival airport
-3. Airlines serving this route
-4. Typical flight duration
-5. Estimated airfare range
-6. Peak season pricing warning
-7. Booking advice
-
-Return concise travel guidance.
-"""
-
-
-
-
-# Flight Agent
 
 async def flight_agent(state: TravelState):
-    print("\nINSIDE FLIGHT AGENT\n")
+    # No LLM here: the final agent reads the API data directly.
+    data = await run_lookup("Flight", search_flights, state["user_query"], 5)
 
-    query = state["user_query"]
+    if data.startswith("Flight API request failed"):
+        print(data)
+        data = "Flight information unavailable."
 
-    try:
-        # Run synchronous HTTP requests outside the event loop.
-        flight_data = await asyncio.to_thread(
-            search_flights,
-            query,
-        )
+    return {"flight_results": data}
 
-        prompt = f"""
-        You are an expert flight travel assistant.
-
-        User Request:
-        {query}
-
-        Flight API Results:
-        {flight_data}
-
-        Instructions:
-        1. Explain available flight information.
-        2. Identify departure and arrival airports.
-        3. Summarize airline and flight status when available.
-        4. Never invent flight schedules or airline availability.
-        5. Do not invent ticket prices or flight durations.
-        6. Clearly mention when live flight data is unavailable.
-        """
-
-        response = await llm.ainvoke([
-            SystemMessage(
-                content="You are an expert flight travel planner."
-            ),
-            HumanMessage(content=prompt),
-        ])
-
-        flight_results = normalize_content(response.content)
-
-    except Exception as exc:
-        print(f"Flight agent error: {exc}")
-        flight_results = (
-            f"Flight information unavailable: {exc}"
-        )
-
-    return {
-        "flight_results": flight_results,
-        "messages": [
-            AIMessage(content="Flight information processed.")
-        ],
-        "llm_calls": state.get("llm_calls", 0) + 1,
-    }
-
-
-
-
-
-# =========================
-# Hotel Agent
-# =========================
 
 async def hotel_agent(state: TravelState):
-    print("\nINSIDE HOTEL AGENT\n")
+    # Direct Tavily call: top 5 results, snippets trimmed to 300 characters.
+    data = await run_lookup(
+        "Hotel", tavily_search, f"Best hotels for {state['user_query']}"
+    )
+    return {"hotel_results": data}
 
-    query = f"Best hotels for {state['user_query']}"
 
-    try:
-        tavily_response = await tavily_mcp_search(query)
+def fetch_weather(query: str):
+    city = extract_destination(query)
+    return (
+        f"Current: {get_current_weather(city)}\n"
+        f"Forecast: {get_forecast(city)}"
+    )
 
-        hotel_results = normalize_content(tavily_response)
-
-    except Exception as exc:
-        print(f"Hotel agent error: {exc}")
-        hotel_results = f"Hotel information unavailable: {exc}"
-
-    return {
-        "hotel_results": hotel_results,
-        "messages": [
-            AIMessage(content="Hotel information fetched.")
-        ],
-        "llm_calls": state.get("llm_calls", 0) + 1,
-    }
-
-# =========================
-# Weather Agent
-# =========================
 
 async def weather_agent(state: TravelState):
-    print("\nINSIDE WEATHER AGENT\n")
-
-    try:
-        city = extract_destination(state["user_query"])
-
-        weather_data, forecast_data = await asyncio.gather(
-            weather_mcp_search(city),
-            forecast_mcp_search(city),
-        )
-
-        weather_data = normalize_content(weather_data)
-        forecast_data = normalize_content(forecast_data)
-
-        weather_results = f"""
-        Current Weather:
-        {weather_data}
-
-        Forecast:
-        {forecast_data}
-        """
-
-    except Exception as exc:
-        print(f"Weather agent error: {exc}")
-        weather_results = f"Weather information unavailable: {exc}"
-
-    return {
-        "weather_results": weather_results,
-        "messages": [
-            AIMessage(content="Weather information fetched")
-        ],
-    }
-
+    data = await run_lookup("Weather", fetch_weather, state["user_query"])
+    # Only this parallel node writes llm_calls, so no reducer is needed.
+    return {"weather_results": data, "llm_calls": 1}
 
 
 # =========================
-# Itinerary Agent
+# Final Agent (itinerary + formatting in one LLM call)
 # =========================
-async def itinerary_agent(state: TravelState):
-    prompt = f"""
-Create a complete travel itinerary.
 
-User Query:
-{state['user_query']}
-
-Flight Results:
-{state['flight_results']}
-
-Hotel Results:
-{state['hotel_results']}
-
-Weather Results:
-{state['weather_results']}
-
-Make the itinerary practical, budget-aware, and easy to follow.
-"""
-
-    response = await llm.ainvoke([
-        SystemMessage(content="You are an expert travel planner."),
-        HumanMessage(content=prompt),
-    ])
-
-    return {
-        "itinerary": normalize_content(response.content),
-        "messages": [response],
-        "llm_calls": state.get("llm_calls", 0) + 1,
-    }
-
-
-
-# =========================
-# Final Response Agent
-# =========================
 async def final_agent(state: TravelState):
-    final_prompt = f"""
-Generate the final travel response for the user.
+    prompt = f"""
+Create the travel plan for this request.
 
 User Request:
 {state['user_query']}
 
-Flights:
+Flight Data:
 {state['flight_results']}
 
-Hotels:
+Hotel Search Results:
 {state['hotel_results']}
 
-Weather:
+Weather Data:
 {state['weather_results']}
 
-Itinerary:
-{state['itinerary']}
-
-Format the final answer beautifully using these sections:
-
+Use these sections:
 1. Trip Summary
 2. Flight Information
 3. Hotel Suggestions
@@ -322,24 +172,26 @@ Format the final answer beautifully using these sections:
 6. Estimated Budget
 7. Final Recommendations
 
-Important:
-- Be clear and practical.
-- Mention that live flight API may not provide ticket prices if pricing is unavailable.
-- Include weather-based travel advice.
-- Keep the response useful for real travel planning.
+Rules:
+- Be concise: short bullets, about 700 words. For trips over 7 days, group days.
+- Never invent flight schedules, airline availability, ticket prices or durations.
+- Say clearly when live flight data or prices are unavailable.
+- Label budget figures as rough estimates.
+- The forecast covers only the next few hours, not necessarily the travel dates.
 """
 
+    start = time.perf_counter()
     response = await llm.ainvoke([
-        SystemMessage(
-            content="You are a professional AI travel booking assistant."
-        ),
-        HumanMessage(content=final_prompt),
+        SystemMessage(content="You are a professional travel planner."),
+        HumanMessage(content=prompt),
     ])
+    print(f"Final LLM: {time.perf_counter() - start:.2f}s")
+
+    answer = normalize_content(response.content)
 
     return {
-        "messages": [
-            AIMessage(content=normalize_content(response.content))
-        ],
+        "itinerary": answer,
+        "messages": [AIMessage(content=answer)],
         "llm_calls": state.get("llm_calls", 0) + 1,
     }
 
@@ -350,17 +202,17 @@ Important:
 
 graph = StateGraph(TravelState)
 
+LOOKUPS = ["flight_agent", "hotel_agent", "weather_agent"]
+
 graph.add_node("flight_agent", flight_agent)
 graph.add_node("hotel_agent", hotel_agent)
 graph.add_node("weather_agent", weather_agent)
-graph.add_node("itinerary_agent", itinerary_agent)
 graph.add_node("final_agent", final_agent)
 
-graph.add_edge(START, "flight_agent")
-graph.add_edge("flight_agent", "hotel_agent")
-graph.add_edge("hotel_agent", "weather_agent")
-graph.add_edge("weather_agent", "itinerary_agent")
-graph.add_edge("itinerary_agent", "final_agent")
+for node in LOOKUPS:
+    graph.add_edge(START, node)
+
+graph.add_edge(LOOKUPS, "final_agent")  # waits for all three
 graph.add_edge("final_agent", END)
 
 
@@ -388,9 +240,7 @@ async def initialize_travel_graph():
 
     await checkpointer.setup()
 
-    travel_graph = graph.compile(
-        checkpointer=checkpointer
-    )
+    travel_graph = graph.compile(checkpointer=checkpointer)
 
 
 async def close_travel_graph():
@@ -403,9 +253,11 @@ async def close_travel_graph():
     checkpointer = None
     travel_graph = None
 
+
 # =========================
 # Function for FastAPI
 # =========================
+
 async def run_travel_agent(
     user_input: str,
     thread_id: str | None = None,
@@ -416,17 +268,9 @@ async def run_travel_agent(
     if not thread_id:
         thread_id = f"user_{uuid.uuid4().hex}"
 
-    config = {
-        "configurable": {
-            "thread_id": thread_id
-        }
-    }
-
     result = await travel_graph.ainvoke(
         {
-            "messages": [
-                HumanMessage(content=user_input)
-            ],
+            "messages": [HumanMessage(content=user_input)],
             "user_query": user_input,
             "flight_results": "",
             "hotel_results": "",
@@ -434,14 +278,14 @@ async def run_travel_agent(
             "itinerary": "",
             "llm_calls": 0,
         },
-        config=config,
+        config={"configurable": {"thread_id": thread_id}},
+        # Save one checkpoint at the end instead of after every step.
+        durability="exit",
     )
-
-    final_answer = result["messages"][-1].content
 
     return {
         "thread_id": thread_id,
-        "answer": final_answer,
+        "answer": result["messages"][-1].content,
         "flight_results": result.get("flight_results", ""),
         "hotel_results": result.get("hotel_results", ""),
         "weather_results": result.get("weather_results", ""),
