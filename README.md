@@ -4,7 +4,7 @@
 
 ### One sentence in. A whole trip out.
 
-**A multi-agent travel planner powered by LangGraph and Google Gemini**
+**A multi-agent travel planner with a supervisor, guardrails and human approval, powered by LangGraph and Google Gemini**
 
 ![Python](https://img.shields.io/badge/Python-3.10+-3776AB?style=for-the-badge&logo=python&logoColor=white)
 ![LangGraph](https://img.shields.io/badge/LangGraph-Multi--Agent-1C3C3C?style=for-the-badge)
@@ -22,7 +22,7 @@
 
 ## 🤯 What is this?
 
-You type where you want to go. Three agents gather flights, hotels and weather at the same time, then a fourth writes your plan:
+You type where you want to go. A supervisor checks the request and picks the agents it needs. You get a draft, then approve it or ask for changes:
 
 | | You get |
 |---|---|
@@ -42,48 +42,48 @@ Plus one-click **Copy** and **Download PDF**, because screenshots are so last se
 
 ```mermaid
 flowchart TB
-    U(["🧑 <b>Traveller</b><br/>one sentence"])
-    UI["💻 <b>Web UI</b><br/>HTML · CSS · JS"]
-    API["⚡ <b>FastAPI</b><br/>POST /api/travel"]
-
-    U --> UI
-    UI -- "message + thread_id" --> API
-    API -- "run_travel_agent()" --> GRAPH
-
-    subgraph GRAPH["🧠 LangGraph pipeline · shared TravelState"]
-        direction TB
-        F["🛫 <b>Flight Agent</b><br/>✈️ AviationStack"]
-        H["🏨 <b>Hotel Agent</b><br/>🔎 Tavily Search"]
-        W["🌦️ <b>Weather Agent</b><br/>Gemini + OpenWeatherMap"]
-        R["✨ <b>Final Agent</b><br/>💎 Google Gemini"]
-        F -- "flight_results" --> R
-        H -- "hotel_results" --> R
-        W -- "weather_results" --> R
-    end
-
-    GRAPH -. "checkpoints by thread_id" .-> DB[("🐘 PostgreSQL")]
-    R == "📄 Markdown travel plan" ==> OUT(["🎉 <b>Your trip</b><br/>view · copy · PDF"])
+    U(["🧑 <b>Traveller</b>"]) --> S["🧭 <b>Supervisor + Guardrail</b><br/>💎 Gemini"]
+    S -- "off-topic or unsafe" --> X(["⛔ <b>Blocked</b>"])
+    S --> F["🛫 <b>Flight Agent</b><br/>AviationStack"]
+    S --> H["🏨 <b>Hotel Agent</b><br/>Tavily"]
+    S --> W["🌦️ <b>Weather Agent</b><br/>OpenWeatherMap"]
+    F --> B["💰 <b>Budget Agent</b><br/>💎 Gemini"]
+    H --> B
+    W --> B
+    B --> I["🗓️ <b>Itinerary Agent</b><br/>💎 Gemini"]
+    I --> R{"👤 <b>Your review</b>"}
+    R -- "revise (up to 3 times)" --> I
+    R -- "approve" --> OUT(["🎉 <b>Your trip</b><br/>view · copy · PDF"])
 
     classDef user fill:#FFC94A,stroke:#B7860B,color:#10233F,stroke-width:2px
-    classDef app fill:#10233F,stroke:#5B8DEF,color:#FFFFFF,stroke-width:2px
     classDef agent fill:#1557D6,stroke:#9DBBFF,color:#FFFFFF,stroke-width:2px
-    classDef db fill:#E3F4EA,stroke:#16A34A,color:#10233F,stroke-width:2px
+    classDef stop fill:#FDEAEA,stroke:#C9431F,color:#10233F,stroke-width:2px
 
-    class U,OUT user
-    class UI,API app
-    class F,H,W,R agent
-    class DB db
-    style GRAPH fill:#E8F1F8,stroke:#1557D6,stroke-width:2px,stroke-dasharray:6 4,color:#10233F
+    class U,R,OUT user
+    class S,F,H,W,B,I agent
+    class X stop
 ```
 
-| Agent | Mission | Powered by |
+| Step | Mission | Powered by |
 |---|---|---|
+| 🧭 `supervisor` | Checks the request and chooses the agents | Gemini |
 | 🛫 `flight_agent` | Looks up live flight status | AviationStack |
 | 🏨 `hotel_agent` | Searches the web for hotels | Tavily API |
-| 🌦️ `weather_agent` | Finds the destination, then fetches weather and forecast | Gemini + OpenWeatherMap |
-| ✨ `final_agent` | Builds the itinerary and writes the final answer | Gemini |
+| 🌦️ `weather_agent` | Fetches current weather and a short forecast | OpenWeatherMap |
+| 💰 `budget_agent` | Assesses whether the budget is realistic | Gemini |
+| 🗓️ `itinerary_agent` | Writes the draft and revises it from your feedback | Gemini |
+| 👤 `human_approval` | Pauses the graph until you respond | LangGraph `interrupt` |
+| ✨ `final_agent` | Returns the approved draft, unchanged | No LLM call |
 
-The first three run in parallel, and `final_agent` waits for all of them. Each lookup has an 8-second limit. LangGraph saves one checkpoint per request to PostgreSQL by `thread_id`.
+The selected flight, hotel and weather agents run in parallel, each with an 8-second limit. State is checkpointed in PostgreSQL by `thread_id`, so a paused draft can be resumed.
+
+### 🛡️ Guardrails
+
+- Unrelated, harmful or prompt-changing requests are blocked before any lookup runs
+- Revision feedback is checked too
+- If the check itself fails, nothing is processed and you are asked to retry
+- Requests are limited to 2,000 characters and feedback to 1,000
+- The plan's HTML is sanitised in the browser
 
 ---
 
@@ -91,11 +91,19 @@ The first three run in parallel, and `final_agent` waits for all of them. Each l
 
 Every run can be traced in LangSmith, so you can see each agent and Gemini request.
 
+A blocked request stops at the supervisor. In one sample run it took **2.04s, 361 tokens and $0.0004**.
+
+![LangSmith trace of a TripMate run before optimisation](docs/guardrills_trace.png)
+
+### ⚡ Speed optimisation
+
+These measurements were taken **before the supervisor, guardrails, budget agent and approval step were added**, so they do not describe the current workflow.
+
 The trace below is from before the optimisation, when the agents ran one after another.
 
 ![LangSmith trace of a TripMate run before optimisation](docs/langsmith-trace.png)
 
-## **Response time fell from 34.68s to 8.74s, a 75% reduction (about 4× faster).**
+### **Response time fell from 34.68s to 8.74s, a 75% reduction (about 4× faster).**
 
 ![LangSmith trace of a TripMate run after optimisation](docs/optimized-langsmith-trace.png)
 
@@ -111,7 +119,7 @@ Measured in LangSmith on the same 5-day Japan trip request, one run each:
 
 Timings vary by request and API speed. A later 5-day Dubai request took 12.02s.
 
-### What changed
+#### What changed in that optimisation
 
 - Flight, hotel and weather lookups run in parallel instead of one after another
 - The flight summary LLM call was removed
@@ -132,6 +140,7 @@ Timings vary by request and API speed. A later 5-day Dubai request took 12.02s.
 │   ├── mcp_client.py         # Destination extraction (MCP client)
 │   ├── weather_mcp_server.py # Weather functions (also runs as an MCP server)
 │   └── tavily_tool.py        # Hotel search via the Tavily API
+├── requirements.txt
 ├── templates/
 │   └── index.html
 └── static/
@@ -154,7 +163,7 @@ Timings vary by request and API speed. A later 5-day Dubai request took 12.02s.
 | Airport data | `airportsdata`, `pycountry` |
 | Web search | Tavily |
 | Tracing (optional) | LangSmith |
-| Frontend | HTML, CSS, JavaScript, marked, html2pdf.js |
+| Frontend | HTML, CSS, JavaScript, marked, html2pdf.js, DOMPurify |
 
 ---
 
@@ -177,10 +186,7 @@ source venv/bin/activate      # Windows: venv\Scripts\activate
 ### 3. Install dependencies
 
 ```bash
-pip install fastapi uvicorn jinja2 pydantic python-dotenv certifi requests \
-    langgraph langgraph-checkpoint-postgres langchain-core \
-    langchain-google-genai langchain-mcp-adapters mcp \
-    airportsdata pycountry "psycopg[binary]" tavily-python
+pip install -r requirements.txt
 ```
 
 ### 4. Add your keys
@@ -229,31 +235,52 @@ Open **http://127.0.0.1:8000** and pick a destination. 🎉
 
 ## 🔌 API
 
-`POST /api/travel`
+### Create a draft: `POST /api/travel`
 
 ```json
 {
-  "message": "Plan a 5 days Dubai trip from Dhaka",
-  "thread_id": null
+  "message": "Plan a 5 days Dubai trip from Dhaka"
 }
 ```
 
-Response:
+Main response fields:
 
 ```json
 {
   "success": true,
   "thread_id": "user_...",
-  "answer": "Markdown travel plan",
-  "flight_results": "...",
-  "hotel_results": "...",
-  "weather_results": "...",
-  "itinerary": "...",
+  "answer": "Markdown draft",
+  "requires_approval": true,
+  "revisions_left": 3,
+  "selected_agents": ["flight_agent", "hotel_agent", "itinerary_agent"],
+  "guardrail_allowed": true,
   "llm_calls": 2
 }
 ```
 
-An empty message returns `400`, and a failed run returns `500`, both with `success: false` and an `error` message.
+A blocked request returns `200` with `guardrail_allowed: false`, and the reason in `answer`.
+
+### Review it: `POST /api/travel/approve`
+
+```json
+{
+  "thread_id": "user_...",
+  "approved": false,
+  "feedback": "Reduce the hotel cost and add one free day"
+}
+```
+
+`approved: false` returns a revised draft. `approved: true` returns the final plan.
+
+### Errors
+
+| Status | Meaning |
+|---|---|
+| `400` | Empty message, missing or blocked feedback, or revision limit reached |
+| `409` | No draft is waiting for approval |
+| `422` | Invalid request body, such as text over the length limit |
+| `500` | The run failed |
+| `503` | The guardrail check was unavailable |
 
 `GET /health` returns the API status.
 
@@ -265,6 +292,15 @@ An empty message returns `400`, and a failed run returns `500`, both with `succe
 - 🏙️ `Plan a 5 days Dubai trip from Delhi with flights, hotels and sightseeing.`
 - 🏝️ `Plan a 7 days Thailand trip from India with budget hotels.`
 
+## 🧪 Run the tests
+
+```bash
+pip install pytest httpx
+python -m pytest -q
+```
+
+The tests use stand-ins for Gemini, the travel APIs and the database, so no real keys are needed.
+
 ---
 
 ## ⚠️ Turbulence ahead
@@ -273,12 +309,15 @@ An empty message returns `400`, and a failed run returns `500`, both with `succe
 - The forecast covers only the next five intervals (about 15 hours), not your whole trip.
 - Budgets are AI estimates. Verify prices, visas and timings before booking.
 - This app plans trips. It does not book them.
+- Refreshing the page removes the draft from the screen.
 
 ---
 
 ## 🗺️ Next destinations
 
 - [x] Run flight, hotel and weather agents in parallel
+- [x] Supervisor agent and input guardrails
+- [x] Human-in-the-loop approval
 - [ ] Use earlier messages in follow-up requests
 - [ ] Stream agent progress to the UI
 - [ ] Forecast for the actual travel dates

@@ -1,5 +1,14 @@
-let currentThreadId = localStorage.getItem("travel_thread_id") || null;
+let currentThreadId = null;
 let latestAnswerMarkdown = "";
+let waitingForApproval = false;
+
+const AGENT_LABELS = {
+    flight_agent: "✈️ Flight Agent",
+    hotel_agent: "🏨 Hotel Agent",
+    weather_agent: "🌦️ Weather Agent",
+    budget_agent: "💰 Budget Agent",
+    itinerary_agent: "🗓️ Itinerary Agent"
+};
 
 function setPrompt(text) {
     document.getElementById("userInput").value = text;
@@ -35,69 +44,165 @@ function hideError() {
     errorBox.textContent = "";
 }
 
-function showResult(answer, threadId) {
+function showWorkflow(data) {
+    const chips = document.getElementById("agentChips");
+    const badge = document.getElementById("guardrailBadge");
+    const blocked = data.guardrail_allowed === false;
+
+    document.getElementById("supervisorReasoning").textContent =
+        data.supervisor_reasoning || "Supervisor routing completed.";
+
+    chips.replaceChildren(...(data.selected_agents || []).map((agent) => {
+        const chip = document.createElement("span");
+        chip.className = "agent-chip";
+        chip.textContent = AGENT_LABELS[agent] || agent;
+        return chip;
+    }));
+
+    badge.textContent = blocked ? "Guardrail blocked" : "Guardrail passed";
+    badge.classList.toggle("blocked", blocked);
+    document.getElementById("workflowSection").classList.remove("hidden");
+}
+
+function showResult(answer, threadId, isDraft = false) {
     latestAnswerMarkdown = answer;
 
     const resultSection = document.getElementById("resultSection");
     const resultBox = document.getElementById("resultBox");
-    const threadInfo = document.getElementById("threadInfo");
 
-    if (typeof marked !== "undefined") {
-        resultBox.innerHTML = marked.parse(answer);
+    // The plan can contain text from web searches, so sanitize the HTML.
+    if (typeof marked !== "undefined" && typeof DOMPurify !== "undefined") {
+        resultBox.innerHTML = DOMPurify.sanitize(marked.parse(answer));
     } else {
         resultBox.innerText = answer;
     }
 
-    threadInfo.textContent = `Thread ID: ${threadId}`;
+    document.getElementById("resultTitle").textContent =
+        isDraft ? "Draft Travel Plan" : "Your AI Travel Plan";
+    document.getElementById("threadInfo").textContent = `Thread ID: ${threadId}`;
 
     resultSection.classList.remove("hidden");
+    resultSection.scrollIntoView({ behavior: "smooth", block: "start" });
+}
 
-    resultSection.scrollIntoView({
-        behavior: "smooth",
-        block: "start"
+function showApproval(data) {
+    waitingForApproval = true;
+
+    const left = data.revisions_left;
+    document.getElementById("approvalRequest").textContent = data.approval_request;
+    document.getElementById("approvalFeedback").value = "";
+    document.getElementById("revisionsLeft").textContent =
+        `${left} revision${left === 1 ? "" : "s"} left`;
+    document.getElementById("approvalSection").classList.remove("hidden");
+}
+
+function hideApproval() {
+    waitingForApproval = false;
+    document.getElementById("approvalSection").classList.add("hidden");
+}
+
+function handleResponse(data) {
+    currentThreadId = data.thread_id;
+    showWorkflow(data);
+
+    if (data.guardrail_allowed === false) {
+        hideApproval();
+        document.getElementById("resultSection").classList.add("hidden");
+        showError(data.answer);
+        return;
+    }
+
+    if (data.requires_approval) {
+        showApproval(data);
+        showResult(data.answer, data.thread_id, true);
+    } else {
+        hideApproval();
+        showResult(data.answer, data.thread_id);
+    }
+}
+
+async function postJSON(url, body) {
+    const response = await fetch(url, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(body)
     });
+
+    const data = await response.json();
+
+    if (!response.ok || !data.success) {
+        throw new Error(data.error || "Something went wrong.");
+    }
+
+    return data;
 }
 
 async function sendMessage() {
     hideError();
 
-    const input = document.getElementById("userInput");
-    const message = input.value.trim();
+    if (waitingForApproval) {
+        showError("Please approve or revise the current draft first.");
+        return;
+    }
+
+    const message = document.getElementById("userInput").value.trim();
 
     if (!message) {
         showError("Please enter your travel request first.");
         return;
     }
 
+    if (document.getElementById("sendBtn").disabled) {
+        return;
+    }
+
     setLoading(true);
+    document.getElementById("workflowSection").classList.add("hidden");
+    document.getElementById("resultSection").classList.add("hidden");
 
     try {
-        const response = await fetch("/api/travel", {
-            method: "POST",
-            headers: {
-                "Content-Type": "application/json"
-            },
-            body: JSON.stringify({
-                message: message,
-                thread_id: currentThreadId
-            })
-        });
-
-        const data = await response.json();
-
-        if (!response.ok || !data.success) {
-            throw new Error(data.error || "Something went wrong.");
-        }
-
-        currentThreadId = data.thread_id;
-        localStorage.setItem("travel_thread_id", currentThreadId);
-
-        showResult(data.answer, data.thread_id);
-
+        handleResponse(await postJSON("/api/travel", { message }));
     } catch (error) {
         showError(error.message);
     } finally {
         setLoading(false);
+    }
+}
+
+async function submitApproval(approved) {
+    hideError();
+
+    const feedbackInput = document.getElementById("approvalFeedback");
+    const feedback = feedbackInput.value.trim();
+    const buttons = [
+        document.getElementById("approveBtn"),
+        document.getElementById("reviseBtn")
+    ];
+
+    if (!waitingForApproval || buttons[0].disabled) {
+        return;
+    }
+
+    if (!approved && !feedback) {
+        showError("Please enter revision feedback before requesting changes.");
+        feedbackInput.focus();
+        return;
+    }
+
+    buttons.forEach((button) => (button.disabled = true));
+    document.getElementById("sendBtn").disabled = true;
+
+    try {
+        handleResponse(await postJSON("/api/travel/approve", {
+            thread_id: currentThreadId,
+            approved,
+            feedback
+        }));
+    } catch (error) {
+        showError(error.message);
+    } finally {
+        buttons.forEach((button) => (button.disabled = false));
+        document.getElementById("sendBtn").disabled = false;
     }
 }
 
@@ -111,7 +216,7 @@ function copyResult() {
 
     navigator.clipboard.writeText(text)
         .then(() => {
-            const copyBtn = document.querySelector(".copy-btn");
+            const copyBtn = document.querySelector("#resultSection .copy-btn");
             const oldText = copyBtn.textContent;
 
             copyBtn.textContent = "Copied!";
@@ -133,7 +238,7 @@ function downloadPDF() {
         return;
     }
 
-    const downloadBtn = document.querySelector(".download-btn");
+    const downloadBtn = document.querySelector("#resultSection .download-btn");
     const oldText = downloadBtn.textContent;
 
     downloadBtn.textContent = "Preparing PDF...";

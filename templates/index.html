@@ -31,7 +31,7 @@
             <div class="badge">A Multi-Agent Travel Planner with LangGraph</div>
             <h1>Plan your perfect trip <span>with AI</span></h1>
             <p>
-                Search flights, discover hotels, and generate a complete travel itinerary using a multi-agent LangGraph system.
+                Search flights, discover hotels, check weather and budget, then review the draft before your plan is final.
             </p>
         </section>
 
@@ -46,6 +46,7 @@
                 <div class="input-area">
                     <textarea
                         id="userInput"
+                        maxlength="2000"
                         aria-label="Your travel request"
                         placeholder="Plan a complete 7 days Japan trip including flights, hotels and sightseeing under 2 lakhs..."
                     ></textarea>
@@ -53,7 +54,7 @@
                     <div class="action-row">
                         <!-- <span class="shortcut"><kbd>Ctrl</kbd> + <kbd>Enter</kbd> to generate</span> -->
                         <button id="sendBtn" onclick="sendMessage()">
-                            <span id="btnText">Generate Plan</span>
+                            <span id="btnText">Generate Draft</span>
                             <span id="btnLoader" class="loader hidden"></span>
                         </button>
                     </div>
@@ -85,7 +86,8 @@
                 <ol>
                     <li><strong>Flights</strong><span>Search flight options</span></li>
                     <li><strong>Hotels</strong><span>Discover places to stay</span></li>
-                    <li><strong>Itinerary</strong><span>A complete travel plan</span></li>
+                    <li><strong>Weather &amp; budget</strong><span>Check conditions and costs</span></li>
+                    <li><strong>Your review</strong><span>Approve or revise the draft</span></li>
                 </ol>
                 <div class="barcode" aria-hidden="true"></div>
             </aside>
@@ -94,11 +96,22 @@
 
         <section id="errorBox" class="error-box hidden" role="alert"></section>
 
+        <section id="workflowSection" class="result-section hidden">
+            <div class="result-header">
+                <div>
+                    <h2>Execution plan</h2>
+                    <p id="supervisorReasoning"></p>
+                </div>
+                <span id="guardrailBadge" class="guardrail-badge">Guardrail passed</span>
+            </div>
+            <div id="agentChips" class="agent-chips"></div>
+        </section>
+
         <section id="resultSection" class="result-section hidden">
 
             <div class="result-header">
                 <div>
-                    <h2>Your AI Travel Plan</h2>
+                    <h2 id="resultTitle">Your AI Travel Plan</h2>
                     <p id="threadInfo">Thread ID: -</p>
                 </div>
 
@@ -115,6 +128,33 @@
 
         </section>
 
+        <section id="approvalSection" class="result-section approval-section hidden">
+            <div class="card-header">
+                <h2>Review the draft</h2>
+                <p id="approvalRequest"></p>
+            </div>
+
+            <div class="input-area">
+                <textarea
+                    id="approvalFeedback"
+                    maxlength="1000"
+                    aria-label="Revision feedback"
+                    placeholder="For example: reduce the hotel cost and add one free day..."
+                ></textarea>
+            </div>
+
+            <div class="approval-actions">
+                <button id="approveBtn" class="download-btn" onclick="submitApproval(true)">Approve plan</button>
+                <button id="reviseBtn" class="copy-btn" onclick="submitApproval(false)">Revise draft</button>
+                <span id="revisionsLeft" class="revisions-left"></span>
+            </div>
+
+            <div class="progress" role="status">
+                <div class="progress-bar"></div>
+                <p>Working on your review.</p>
+            </div>
+        </section>
+
     </main>
 
     <footer>
@@ -123,6 +163,8 @@
 
     <!-- Markdown Renderer -->
     <script src="https://cdn.jsdelivr.net/npm/marked/marked.min.js"></script>
+
+    <script src="https://cdn.jsdelivr.net/npm/dompurify@3/dist/purify.min.js"></script>
 
     <!-- PDF Download Library -->
     <script src="https://cdnjs.cloudflare.com/ajax/libs/html2pdf.js/0.10.1/html2pdf.bundle.min.js"></script>
